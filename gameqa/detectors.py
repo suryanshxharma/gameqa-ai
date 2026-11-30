@@ -12,9 +12,9 @@ from gameqa.models import BugEvent
 class BugDetector:
     def __init__(
         self,
-        softlock_threshold_frames: int = 45,
+        softlock_threshold_frames: int = 50,
         oob_y_threshold: float = -100.0,
-        fps_drop_threshold: float = 25.0
+        fps_drop_threshold: float = 20.0
     ):
         self.softlock_threshold_frames = softlock_threshold_frames
         self.oob_y_threshold = oob_y_threshold
@@ -25,6 +25,8 @@ class BugDetector:
         self.recent_actions: List[str] = []
         self.recent_frames: List[np.ndarray] = []
         self.max_history = 120 # 2 seconds of 60 FPS history for repro clipping
+        self.logged_softlock_coords: List[Tuple[float, float]] = []
+        self.last_bug_step = -100
 
     def update(
         self,
@@ -46,6 +48,10 @@ class BugDetector:
             self.recent_actions.pop(0)
             self.recent_frames.pop(0)
 
+        # Cooldown check: prevent duplicate spam within 30 frames of another bug
+        if step - self.last_bug_step < 30:
+            return None
+
         # 1. Softlock Detection: Active control inputs registered, but 0 spatial movement across N frames
         is_moving_action = action_name not in ("NOOP", "IDLE")
         if self.last_positions and (x, y) == self.last_positions[-1] and is_moving_action:
@@ -57,24 +63,29 @@ class BugDetector:
         if len(self.last_positions) > 60:
             self.last_positions.pop(0)
 
-        # Trigger Softlock Bug
+        # Trigger Softlock Bug (only once per unique spatial coordinate within 8px radius)
         if self.stuck_counter >= self.softlock_threshold_frames:
             self.stuck_counter = 0
-            return BugEvent(
-                bug_id=f"BUG-SOFTLOCK-{step}",
-                category="SOFTLOCK",
-                severity="HIGH",
-                title=f"Player Geometry Softlock at X={x:.1f}, Y={y:.1f}",
-                description=f"Player is trapped in collision geometry. Continuous directional input '{action_name}' registered for {self.softlock_threshold_frames} frames with 0 displacement.",
-                step=step,
-                coordinates={"x": x, "y": y},
-                repro_sequence=list(self.recent_actions[-20:]),
-                video_clip_path="",
-                screenshot_path=""
-            )
+            is_duplicate = any(abs(x - lx) < 8.0 and abs(y - ly) < 8.0 for lx, ly in self.logged_softlock_coords)
+            if not is_duplicate:
+                self.logged_softlock_coords.append((x, y))
+                self.last_bug_step = step
+                return BugEvent(
+                    bug_id=f"BUG-SOFTLOCK-{step}",
+                    category="SOFTLOCK",
+                    severity="HIGH",
+                    title=f"Player Geometry Softlock at X={x:.1f}, Y={y:.1f}",
+                    description=f"Player is trapped in collision geometry. Continuous directional input '{action_name}' registered for {self.softlock_threshold_frames} frames with 0 displacement.",
+                    step=step,
+                    coordinates={"x": x, "y": y},
+                    repro_sequence=list(self.recent_actions[-20:]),
+                    video_clip_path="",
+                    screenshot_path=""
+                )
 
         # 2. Out-of-Bounds (OOB) / Void Fall Detection
         if y < self.oob_y_threshold or metadata.get("out_of_bounds", False):
+            self.last_bug_step = step
             return BugEvent(
                 bug_id=f"BUG-OOB-{step}",
                 category="OUT_OF_BOUNDS",
@@ -88,8 +99,9 @@ class BugDetector:
                 screenshot_path=""
             )
 
-        # 3. Severe Performance / FPS Stutter
-        if fps < self.fps_drop_threshold:
+        # 3. Severe Performance / FPS Stutter (ignore initial startup frame 1..10)
+        if fps < self.fps_drop_threshold and step > 15:
+            self.last_bug_step = step
             return BugEvent(
                 bug_id=f"BUG-PERF-{step}",
                 category="PERFORMANCE_DROP",
